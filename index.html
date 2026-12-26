@@ -1070,7 +1070,7 @@ const PAYSTACK_WORKER_URL = "https://studypadaistudycompanionpaymentpaystackgate
       email: user.email,
       amount: plan.amount, 
       currency: 'ZAR',
-      plan: plan.code, 
+      planCode: plan.code, 
       metadata: {
         custom_fields: [
           { display_name: 'Plan', variable_name: 'plan', value: plan.name },
@@ -1916,6 +1916,123 @@ ${qzMode === 'test' ? 'Questions should be exam-style, testing deep understandin
   window.closeResearchPage = closeResearchPage;
   window.runHumanizer = runHumanizer;
   window.clearHumanizer = clearHumanizer;
+</script>
+<!-- StudyPad access fix: paste AFTER your main </script>, just before </body> -->
+<script>
+var devClicks = 0, speechSession = 0, utterToken = 0, tutorPages = [];
+var currentDocText = '', currentDocName = '', currentDocScore = null;
+
+const TRIAL_MS = 24 * 60 * 60 * 1000;
+const RANK = { starter: 1, pro: 2, elite: 3, ultimate: 4 };
+const NEEDS = { humanizer: 1, summarizer: 2, documents: 2, quiz: 3, flashcards: 3, examprep: 3, gradepilot: 3, tutor: 4 };
+const userKey = k => `studypad_${k}_${auth.currentUser.uid}`;
+
+function saveSub(tier, expiry) { localStorage.setItem(userKey('sub'), JSON.stringify({ tier, expiry })); }
+function getSub() {
+  if (!auth.currentUser) return null;
+  // Your payment code saves to shared keys: move that onto this account
+  if (localStorage.getItem('studypad_payment_ref')) {
+    saveSub(String(localStorage.getItem('studypad_premium_tier')).toLowerCase(), Number(localStorage.getItem('studypad_premium_expiry')));
+    localStorage.removeItem('studypad_payment_ref');
+  }
+  const sub = JSON.parse(localStorage.getItem(userKey('sub')) || 'null');
+  return sub && Date.now() < sub.expiry ? sub : null;
+}
+function trialLeft() {
+  if (!auth.currentUser) return null;
+  const start = Number(localStorage.getItem(userKey('trial1_start')));
+  return start ? Math.max(0, start + TRIAL_MS - Date.now()) : null;
+}
+function level() {
+  const sub = getSub();
+  return sub ? (RANK[sub.tier] || 0) : (trialLeft() > 0 ? 4 : 0);
+}
+const canUse = page => level() >= (NEEDS[page] || 0);
+function requireAccess(page) {
+  if (canUse(page)) return true;
+  if (auth.currentUser) openPricing(); else openAuthModal();
+  return false;
+}
+
+// Trial offer popup, and a trial button on the pricing screen
+document.body.insertAdjacentHTML('beforeend', `
+<div class="modal-overlay" id="trialModal"><div class="modal-box" style="text-align:center;">
+  <h2 style="margin-bottom:8px;">Try everything free for 1 day</h2>
+  <p style="margin-bottom:20px;">No card needed. The 24 hours start when you tap Start.</p>
+  <button class="btn-primary" style="width:100%;margin-bottom:10px;" onclick="startTrial()">Start free trial</button>
+  <button class="btn-secondary" style="width:100%;" onclick="trialModal.classList.remove('active')">Not now</button>
+</div></div>`);
+document.querySelector('#pricingModal .tier-grid').insertAdjacentHTML('beforebegin',
+  '<button class="btn-primary hidden" id="trialBtn" style="width:100%;" onclick="startTrial()">Start 1-day free trial</button>');
+
+function startTrial() {
+  if (!auth.currentUser || trialLeft() !== null) return;
+  localStorage.setItem(userKey('trial1_start'), Date.now());
+  trialModal.classList.remove('active');
+  closePricing(); checkTrialStatus();
+}
+
+const basicShowPage = showPage;
+showPage = function (page) { if (requireAccess(page)) basicShowPage(page); };
+
+// Replaces your old version. Runs every second for the countdown and the lock
+checkTrialStatus = function () {
+  const sub = getSub(), left = trialLeft();
+  let label = 'Online';
+  if (sub) label = 'Plan: ' + sub.tier;
+  else if (left > 0) label = 'Trial: ' + new Date(left).toISOString().slice(11, 19) + ' left';
+  else if (left === 0) label = 'Trial expired';
+  else if (auth.currentUser) label = 'Free account';
+  document.getElementById('trialStatusText').textContent = label;
+  document.getElementById('trialBtn').classList.toggle('hidden', !auth.currentUser || left !== null || !!sub);
+  isPremium = level() > 0;
+  document.getElementById('studentLockOverlay').classList.toggle('hidden', canUse('documents'));
+  const open = document.querySelector('.page.active');
+  if (open && !canUse(open.id.replace('page-', ''))) {
+    basicShowPage('dashboard');
+    if (auth.currentUser) openPricing();
+  }
+};
+setInterval(checkTrialStatus, 1000);
+auth.onAuthStateChanged(user => {
+  checkTrialStatus();
+  trialModal.classList.toggle('active', !!user && !getSub() && trialLeft() === null);
+});
+
+// Pro plan: 10 detector scans a month
+function useScan() {
+  if (!canUse('documents')) return false;
+  if (level() !== 2) return true;
+  const k = userKey('scans_' + new Date().toISOString().slice(0, 7));
+  const used = Number(localStorage.getItem(k));
+  if (used >= 10) return false;
+  localStorage.setItem(k, used + 1);
+  return true;
+}
+const basicDetector = runStudentDetector;
+runStudentDetector = function () {
+  if (!currentDocText) return alert('Please upload a document first.');
+  if (useScan()) basicDetector(); else openPricing();
+};
+const basicLecturer = handleLecturerUpload;
+handleLecturerUpload = function (input) {
+  if ([...input.files].every(() => useScan())) basicLecturer(input); else openPricing();
+};
+
+const basicHumanizer = runHumanizer;
+runHumanizer = function () {
+  if (!requireAccess('humanizer')) return;
+  if (level() === 1 && document.getElementById('hInput').value.trim().split(/\s+/).length > 1000)
+    return alert('Starter allows 1,000 words per run.');
+  basicHumanizer();
+};
+
+verifyDevCode = function () {
+  if (document.getElementById('devCodeInput').value !== 'STUDYCOMPANION2026') return alert('Invalid code.');
+  if (!auth.currentUser) return alert('Log in first.');
+  saveSub('ultimate', Date.now() + 365 * TRIAL_MS);
+  checkTrialStatus(); closeDevModal(); alert('Developer unlocked.');
+};
 </script>
 </body>
 </html>
